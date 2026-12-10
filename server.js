@@ -764,12 +764,33 @@ function ensureBeep(d) {
   }
   return beepP[d];
 }
-// the menu: 1 = record the question, 2 = type it; it is played after the opening message and after every answer
+// the menu: 1 = record the question, 2 = type it; it is played only at the start of the conversation (until the caller chooses)
 const tapAny = (s, pre, menu) => {
   s.n++;
   s.mode = 'menu';
   s.p = 'K' + s.e + s.n;
   return 'read=' + pre + '.t-' + (menu || MENU) + '=' + s.p + ',no,1,1,' + WAIT_SEC + TAP_EMPTY;
+};
+// starts the way of asking that the caller chose (s.pick): 'rec' = record, 'type' = type with the keys
+const startRec = (s, pre) => { s.pick = 'rec'; return askFor(s, (pre ? pre + '.' : '') + recPre(s)); };
+const startType = (s, pre) => {
+  s.pick = 'type';
+  s.buf = '';
+  const help = s.kbSeen ? KB_SHORT : KB_START;
+  s.kbSeen = true;
+  return kbAsk(s, (pre ? pre + '.' : '') + 't-' + help);
+};
+// the next question: once the caller chose recording or typing, it goes straight there without the menu
+const nextQ = (s, pre) => {
+  if (s.pick === 'rec') return startRec(s, pre);
+  if (s.pick === 'type') return startType(s, pre);
+  return tapAny(s, pre || 't-' + KB_MORE);
+};
+// nothing was recorded or typed: ask again, and hang up after 3 times in a row so a silent line does not loop forever
+const retryQ = (s, msg) => {
+  s.miss = (s.miss || 0) + 1;
+  if (s.miss >= 3) return 'id_list_message=t-' + sp('להתראות');
+  return nextQ(s, 't-' + msg);
 };
 // the answer is played in its own read: a key pressed while it plays stops it and moves on to the next question
 const ansFor = (s, pre) => {
@@ -806,7 +827,8 @@ function kbKey(s, raw) {
 // the typed keys of the whole question arrive in one request, ended by #
 async function kbStep(s, q, id, T0, first) {
   const d = digitsOf(first !== undefined ? first : q[s.p]);
-  if (!d) return tapAny(s, 't-' + sp('לא הוקלד כלום'));
+  if (!d) return retryQ(s, sp('לא הוקלד כלום'));
+  s.miss = 0;
   s.buf = '';
   kbKey(s, d);
   const text = kbFinal(s.buf.replace(/\s+/g, ' ').trim().slice(0, 600));
@@ -823,15 +845,17 @@ async function turnStep(s, q, id, T0) {
       // the caller stopped the answer: the model is told, so the next question continues from it
       const lm = s.h[s.h.length - 1];
       if (lm && lm.role === 'model' && lm.parts && lm.parts[0]) lm.parts[0].text += ' (המשתמש עצר את ההקראה לפני סופה)';
-      // 1 = record and 2 = type right away, any other key opens the menu
-      if (d === '1' || d === '2') s.mode = 'menu';
+      // 1 = switch to recording and 2 = switch to typing; any other key goes on with the way that was chosen
+      if (d === '1') return startRec(s);
+      if (d === '2') return startType(s);
     }
-    if (s.mode === 'ans') return tapAny(s, 't-' + KB_MORE);
+    // the answer ended (or was stopped): straight to the next question in the chosen way, without the menu
+    return nextQ(s);
   }
   if (s.mode === 'menu') {
     const d = digitsOf(q[s.p]);
-    if (d === '1') { s.miss = 0; return askFor(s, recPre(s)); }
-    if (d === '2') { s.miss = 0; s.buf = ''; const help = s.kbSeen ? KB_SHORT : KB_START; s.kbSeen = true; return kbAsk(s, 't-' + help); }
+    if (d === '1') { s.miss = 0; return startRec(s); }
+    if (d === '2') { s.miss = 0; return startType(s); }
     s.miss = (s.miss || 0) + 1;
     if (s.miss >= 3) return 'id_list_message=t-' + sp('להתראות');
     return tapAny(s, 't-' + sp(d ? 'המקש לא מוכר' : 'לא התקבלה בחירה'));
@@ -861,7 +885,8 @@ function statusMsg(s) {
 
 // starts the turn in the background and plays the songs of the songs folder until the answer is ready
 function runTurn(s, q, id, T0, typed) {
-  if (!typed && !q[s.p]) return tapAny(s, 't-' + AGAIN);
+  if (!typed && !q[s.p]) return retryQ(s, AGAIN);
+  s.miss = 0;
   s.jobT0 = Date.now();
   s.hold = null;
   s.waitSaid = false;
@@ -869,7 +894,7 @@ function runTurn(s, q, id, T0, typed) {
   s.searchSaid = false;
   s.searchSig = new Promise(res => { s.onSearch = res; });
   s.holdP = songsFor(s.ph).catch(() => []);
-  s.job = doTurn(s, q, id, s.jobT0, typed).catch(e => { console.error(id, 'turn crashed', e && e.message); return tapAny(s, 't-' + ERR); });
+  s.job = doTurn(s, q, id, s.jobT0, typed).catch(e => { console.error(id, 'turn crashed', e && e.message); return nextQ(s, 't-' + ERR); });
   return holdStep(s, id);
 }
 
@@ -888,7 +913,7 @@ async function holdStep(s, id) {
   const r = await Promise.race([s.job, sleep(HOLD_LAG_MS).then(() => null)]);
   if (r !== null) { s.job = null; return r; }
   { const st = statusMsg(s); if (st) return st; }
-  if (Date.now() - s.jobT0 > BUDGET + 15000) { s.job = null; return tapAny(s, 't-' + ERR); }
+  if (Date.now() - s.jobT0 > BUDGET + 15000) { s.job = null; return nextQ(s, 't-' + ERR); }
   if (!s.hold) s.hold = { i: Math.floor(Math.random() * files.length) };
   const msgs = [];
   for (let k = 0; k < HOLD_CHAIN; k++) msgs.push('f-' + SD + '/' + files[(s.hold.i + k) % files.length]);
@@ -899,7 +924,7 @@ async function holdStep(s, id) {
 
 // one turn: take the recording (or the typed text), ask Gemini, read the answer aloud, upload it; returns the reply for Yemot
 async function doTurn(s, q, id, T0, typed) {
-  const ask = pre => tapAny(s, pre);
+  const ask = pre => nextQ(s, pre);
   // after the answer the caller is invited to type or record the next question
   const more = pre => ansFor(s, pre);
   const deadline = T0 + BUDGET;
