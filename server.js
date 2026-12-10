@@ -800,7 +800,14 @@ const ansFor = (s, pre) => {
   return 'read=' + pre + '=' + s.p + ',no,1,1,1' + TAP_EMPTY;
 };
 // prompt before recording: a few words and a short beep
-const recPre = s => 't-' + sp('דבר אחרי הצליל') + (beepOk[s.d] ? '.f-' + s.d + '/beep' : '');
+// the words are said only before the first recording of the call; after that (after every answer) only the beep is played
+// (if the beep file could not be uploaded, the words are kept so the caller knows when to speak)
+const recPre = s => {
+  const beep = beepOk[s.d] ? 'f-' + s.d + '/beep' : '';
+  if (s.recSeen && beep) return beep;
+  s.recSeen = true;
+  return 't-' + sp('דבר אחרי הצליל') + (beep ? '.' + beep : '');
+};
 // waits for one key sequence (up to 30 digits, ended by #, 10 seconds); every request uses a new parameter name
 const kbAsk = (s, pre) => {
   s.n++;
